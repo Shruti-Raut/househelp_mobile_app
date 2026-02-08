@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, FlatList, TouchableOpacity, ActivityIndicator, Image, Alert, TextInput, Modal, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, StyleSheet, FlatList, TouchableOpacity, ActivityIndicator, Image, Alert, TextInput, Modal, KeyboardAvoidingView, Platform, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons, FontAwesome } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import { Colors } from '@/constants/theme';
 
+import { scheduleBookingAlarms } from '@/services/alarmService';
+
 import CONFIG from '@/constants/Config';
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 interface Booking {
     _id: string;
@@ -18,11 +20,15 @@ interface Booking {
     status: string;
     pricing: { total: number };
     feedback?: { rating: number; comment: string };
+    createdAt: string;
+    _providerName?: string;
+    _displayAmount?: string;
 }
 
 export default function BookingHistory() {
     const [bookings, setBookings] = useState<Booking[]>([]);
     const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
     const [feedbackModal, setFeedbackModal] = useState<{ open: boolean; bookingId: string | null }>({ open: false, bookingId: null });
     const [rating, setRating] = useState(5);
     const [comment, setComment] = useState('');
@@ -32,8 +38,9 @@ export default function BookingHistory() {
         fetchHistory();
     }, []);
 
-    const fetchHistory = async () => {
-        setLoading(true);
+    const fetchHistory = async (isRefreshing = false) => {
+        if (!isRefreshing) setLoading(true);
+        else setRefreshing(true);
         try {
             console.log(`Fetching history from: ${API_URL}/bookings/active and history`);
             const token = await AsyncStorage.getItem('token');
@@ -44,7 +51,33 @@ export default function BookingHistory() {
             console.log('History fetched successfully');
             // Pending in backend currently returns bookings for provider, we need to ensure customer sees theirs
             // Let's filter or assume customer route exists. Actually I added /history route in backend.
-            setBookings([...activeRes.data, ...historyRes.data]);
+            const combined = [...activeRes.data, ...historyRes.data].map(b => ({
+                ...b,
+                _providerName: b.provider?.name || (b.status === 'pending' ? 'Assigning soon...' : 'Not Assigned'),
+                _displayAmount: b.pricing?.total != null ? `₹${b.pricing.total}` : '₹0 (Pending)'
+            }));
+
+            if (combined.length > 0) {
+                console.log('DEBUG First Booking Data:', {
+                    id: combined[0]._id,
+                    status: combined[0].status,
+                    provider: combined[0].provider,
+                    pricing: combined[0].pricing,
+                    calculatedName: combined[0]._providerName,
+                    calculatedAmount: combined[0]._displayAmount
+                });
+            }
+
+            combined.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setBookings(combined);
+
+            // Schedule alarms for today's or future bookings only
+            const today = new Date().toISOString().split('T')[0];
+            combined.forEach(b => {
+                if (b.date >= today) {
+                    scheduleBookingAlarms(b as any).catch(e => console.error('Alarm schedule failed:', e));
+                }
+            });
         } catch (err: any) {
             console.error('Fetch History Error:', err);
             if (err.message) console.log('Error Message:', err.message);
@@ -55,7 +88,34 @@ export default function BookingHistory() {
             }
         } finally {
             setLoading(false);
+            setRefreshing(false);
         }
+    };
+
+    const handleCancel = async (id: string) => {
+        Alert.alert(
+            'Cancel Booking',
+            'Are you sure you want to cancel this booking? This action cannot be undone.',
+            [
+                { text: 'No', style: 'cancel' },
+                {
+                    text: 'Yes, Cancel',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            const token = await AsyncStorage.getItem('token');
+                            await axios.patch(`${API_URL}/bookings/${id}/cancel`, {}, {
+                                headers: { Authorization: `Bearer ${token}` }
+                            });
+                            Alert.alert('Cancelled', 'Booking has been cancelled successfully.');
+                            fetchHistory();
+                        } catch (err: any) {
+                            Alert.alert('Error', err.response?.data?.message || 'Failed to cancel booking');
+                        }
+                    }
+                }
+            ]
+        );
     };
 
     const submitFeedback = async () => {
@@ -80,52 +140,87 @@ export default function BookingHistory() {
         }
     };
 
-    const renderBooking = ({ item }: { item: Booking }) => (
-        <View style={styles.card}>
-            <View style={styles.cardHeader}>
-                <View style={styles.serviceInfo}>
-                    <Text style={styles.serviceName}>{item.service?.name}</Text>
-                    <Text style={styles.dateTime}>{item.date} | {item.timeSlot}</Text>
-                </View>
-                <View style={[styles.statusBadge, { backgroundColor: item.status === 'completed' ? '#E8F5E9' : (item.status === 'cancelled' ? '#FFEBEE' : '#E3F2FD') }]}>
-                    <Text style={[styles.statusText, { color: item.status === 'completed' ? '#2E7D32' : (item.status === 'cancelled' ? '#C62828' : '#1565C0') }]}>
-                        {item.status.toUpperCase()}
-                    </Text>
-                </View>
-            </View>
+    const renderBooking = ({ item }: { item: Booking }) => {
+        // Ultimate fallback check
+        const pName = item._providerName || (item.provider?.name ? String(item.provider.name) : (item.status === 'pending' ? 'Assigning...' : 'Not Assigned'));
+        const pAmount = item._displayAmount || (item.pricing?.total != null ? `₹${item.pricing.total}` : '₹0 (Pending)');
 
-            <View style={styles.divider} />
-
-            <View style={styles.detailRow}>
-                <Ionicons name="person" size={16} color="#666" />
-                <Text style={styles.detailText}>Provider: {item.provider?.name || 'Assigning soon...'}</Text>
-            </View>
-            <View style={styles.detailRow}>
-                <Ionicons name="cash" size={16} color="#666" />
-                <Text style={styles.detailText}>Amount: ₹{item.pricing?.total}</Text>
-            </View>
-
-            {item.status === 'completed' && !item.feedback && (
-                <TouchableOpacity
-                    style={styles.feedbackButton}
-                    onPress={() => setFeedbackModal({ open: true, bookingId: item._id })}
-                >
-                    <Text style={styles.feedbackButtonText}>Rate this service</Text>
-                </TouchableOpacity>
-            )}
-
-            {item.feedback && (
-                <View style={styles.feedbackCard}>
-                    <View style={styles.starsRow}>
-                        {[1, 2, 3, 4, 5].map(s => (
-                            <FontAwesome key={s} name={s <= item.feedback!.rating ? "star" : "star-o"} size={14} color="#FFD700" />
-                        ))}
+        return (
+            <View style={styles.card}>
+                <View style={styles.cardHeader}>
+                    <View style={styles.serviceInfo}>
+                        <Text style={styles.serviceName}>{item.service?.name}</Text>
+                        <Text style={styles.dateTime}>{item.date} | {item.timeSlot}</Text>
                     </View>
-                    <Text style={styles.feedbackComment}>"{item.feedback.comment}"</Text>
+                    <View style={[styles.statusBadge, { backgroundColor: item.status === 'completed' ? '#E8F5E9' : (item.status === 'cancelled' ? '#FFEBEE' : '#E3F2FD') }]}>
+                        <Text style={[styles.statusText, { color: item.status === 'completed' ? '#2E7D32' : (item.status === 'cancelled' ? '#C62828' : '#1565C0') }]}>
+                            {item.status.toUpperCase()}
+                        </Text>
+                    </View>
                 </View>
-            )}
-        </View>
-    );
+
+                <View style={styles.divider} />
+
+                <View style={styles.detailRow}>
+                    <Ionicons name="person" size={16} color="#444" />
+                    <Text style={styles.detailLabel}>Provider:</Text>
+                    <Text style={styles.detailValue}>{pName}</Text>
+                </View>
+                <View style={styles.detailRow}>
+                    <Ionicons name="cash" size={16} color="#444" />
+                    <Text style={styles.detailLabel}>Amount:</Text>
+                    <Text style={styles.detailValue}>{pAmount}</Text>
+                </View>
+                <Text style={{ fontSize: 9, color: '#999', marginLeft: 24, marginTop: 4 }}>{`Ref: ${item._id.slice(-6).toUpperCase()} | Status: ${item.status}`}</Text>
+
+                {item.status === 'completed' && !item.feedback && (
+                    <TouchableOpacity
+                        style={styles.feedbackButton}
+                        onPress={() => setFeedbackModal({ open: true, bookingId: item._id })}
+                    >
+                        <Text style={styles.feedbackButtonText}>Rate this service</Text>
+                    </TouchableOpacity>
+                )}
+
+                {(item.status === 'pending' || item.status === 'confirmed') && (() => {
+                    try {
+                        const startTimeStr = item.timeSlot.split('-')[0].trim(); // "10:00 am"
+                        const [time, ampm] = startTimeStr.split(' ');
+                        let [hours, minutes] = time.split(':').map(Number);
+                        
+                        if (ampm.toLowerCase() === 'pm' && hours < 12) hours += 12;
+                        if (ampm.toLowerCase() === 'am' && hours === 12) hours = 0;
+                        
+                        const bookingStart = new Date(`${item.date}T${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:00`);
+                        const now = new Date();
+                        const diffMins = (bookingStart.getTime() - now.getTime()) / (1000 * 60);
+
+                        return diffMins >= 30; // At least 30 mins before
+                    } catch (e) {
+                        return false;
+                    }
+                })() && (
+                    <TouchableOpacity
+                        style={[styles.feedbackButton, { backgroundColor: '#FFEBEE', marginTop: 10 }]}
+                        onPress={() => handleCancel(item._id)}
+                    >
+                        <Text style={[styles.feedbackButtonText, { color: '#C62828' }]}>Cancel Booking</Text>
+                    </TouchableOpacity>
+                )}
+
+                {item.feedback && (
+                    <View style={styles.feedbackCard}>
+                        <View style={styles.starsRow}>
+                            {[1, 2, 3, 4, 5].map(s => (
+                                <FontAwesome key={s} name={s <= item.feedback!.rating ? "star" : "star-o"} size={14} color="#FFD700" />
+                            ))}
+                        </View>
+                        {item.feedback.comment ? <Text style={styles.feedbackComment}>"{item.feedback.comment}"</Text> : null}
+                    </View>
+                )}
+            </View>
+        );
+    };
 
     if (loading) return <ActivityIndicator style={{ flex: 1 }} />;
 
@@ -143,6 +238,9 @@ export default function BookingHistory() {
                 data={bookings}
                 renderItem={renderBooking}
                 keyExtractor={item => item._id}
+                refreshControl={
+                    <RefreshControl refreshing={refreshing} onRefresh={() => fetchHistory(true)} />
+                }
                 contentContainerStyle={styles.listContent}
                 ListEmptyComponent={<Text style={styles.emptyText}>No bookings found</Text>}
             />
@@ -252,10 +350,16 @@ const styles = StyleSheet.create({
         alignItems: 'center',
         marginBottom: 8,
     },
-    detailText: {
+    detailLabel: {
         fontSize: 14,
-        color: '#555',
+        color: '#666',
         marginLeft: 8,
+    },
+    detailValue: {
+        fontSize: 14,
+        color: '#000',
+        fontWeight: 'bold',
+        marginLeft: 5,
     },
     feedbackButton: {
         marginTop: 15,

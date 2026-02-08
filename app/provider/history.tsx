@@ -7,7 +7,7 @@ import axios from 'axios';
 import { Colors } from '@/constants/theme';
 
 import CONFIG from '@/constants/Config';
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 interface Booking {
     _id: string;

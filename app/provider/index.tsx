@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, FlatList, TouchableOpacity, Alert, ActivityIndicator, ScrollView, Platform, Linking } from 'react-native';
+import { View, Text, StyleSheet, FlatList, TouchableOpacity, Alert, ActivityIndicator, ScrollView, Platform, Linking, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -7,7 +7,8 @@ import axios from 'axios';
 import { Colors } from '@/constants/theme';
 
 import CONFIG from '@/constants/Config';
-const API_URL = CONFIG.API_URL;
+import { scheduleBookingAlarms } from '@/services/alarmService';
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 interface Booking {
     _id: string;
@@ -32,14 +33,16 @@ export default function ProviderHome() {
     const [user, setUser] = useState<User | null>(null);
     const [bookings, setBookings] = useState<Booking[]>([]);
     const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
     const router = useRouter();
 
     useEffect(() => {
         fetchData();
     }, []);
 
-    const fetchData = async () => {
-        setLoading(true);
+    const fetchData = async (isRefreshing = false) => {
+        if (!isRefreshing) setLoading(true);
+        else setRefreshing(true);
         try {
             console.log(`Fetching provider data from: ${API_URL}/auth/me and bookings/active`);
             const token = await AsyncStorage.getItem('token');
@@ -49,36 +52,80 @@ export default function ProviderHome() {
             ]);
             console.log('Provider data fetched successfully');
             setUser(uRes.data);
-            setBookings(bRes.data);
+            const sortedBookings = [...bRes.data];
+            sortedBookings.sort((a, b) => {
+                const dateA = new Date(`${a.date} ${a.timeSlot.split('-')[0]}`);
+                const dateB = new Date(`${b.date} ${b.timeSlot.split('-')[0]}`);
+                return dateB.getTime() - dateA.getTime();
+            });
+            setBookings(sortedBookings);
+
+            // Schedule alarms for all active bookings
+            sortedBookings.forEach(b => {
+                scheduleBookingAlarms(b as any).catch(e => console.error('Alarm schedule failed:', e));
+            });
         } catch (err: any) {
             console.error('Fetch Provider Data Error:', err);
-            if (err.message) console.log('Error Message:', err.message);
-            if (err.code) console.log('Error Code:', err.code);
             if (err.response?.status === 403 || err.response?.status === 401) {
                 await AsyncStorage.clear();
                 router.replace('/');
             }
         } finally {
             setLoading(false);
+            setRefreshing(false);
+        }
+    };
+
+    const handleStart = async (id: string) => {
+        try {
+            console.log(`Attempting to start service: ${id}`);
+            const token = await AsyncStorage.getItem('token');
+            const url = `${API_URL}/bookings/${id}/start`;
+            console.log(`PATCH Request to: ${url}`);
+            
+            const res = await axios.patch(url, {}, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            
+            console.log('Start service response:', res.data);
+            Alert.alert('Service Started', 'You can now begin the service. The customer has been notified.');
+            fetchData();
+        } catch (err: any) {
+            console.error('Start Service Error:', err);
+            if (err.response) {
+                console.error('Error Response Data:', err.response.data);
+                console.error('Error Response Status:', err.response.status);
+            }
+            Alert.alert('Error', `Failed to start service: ${err.response?.data?.message || err.message}`);
+        }
+    };
+
+    const handleStop = async (id: string) => {
+        try {
+            console.log(`Attempting to stop service: ${id}`);
+            const token = await AsyncStorage.getItem('token');
+            const url = `${API_URL}/bookings/${id}/stop`;
+            console.log(`PATCH Request to: ${url}`);
+
+            const res = await axios.patch(url, {}, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+
+            console.log('Stop service response:', res.data);
+            Alert.alert('Service Completed', 'The service has been stopped and marked as completed.');
+            fetchData();
+        } catch (err: any) {
+            console.error('Stop Service Error:', err);
+            if (err.response) {
+                console.error('Error Response Data:', err.response.data);
+                console.error('Error Response Status:', err.response.status);
+            }
+            Alert.alert('Error', `Failed to stop service: ${err.response?.data?.message || err.message}`);
         }
     };
 
     const handleComplete = async (id: string) => {
-        try {
-            const token = await AsyncStorage.getItem('token');
-            await axios.patch(`${API_URL}/bookings/${id}/complete`, {}, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-            Alert.alert('Success', 'Booking marked as completed! You have earned points.');
-            fetchData();
-        } catch (err: any) {
-            if (err.response?.status === 403 || err.response?.status === 401) {
-                await AsyncStorage.clear();
-                router.replace('/');
-            } else {
-                Alert.alert('Error', 'Failed to complete booking');
-            }
-        }
+        handleStop(id); // Redirect to handleStop for consistency
     };
 
     const openMap = (address: string) => {
@@ -106,7 +153,7 @@ export default function ProviderHome() {
                         Hi {user.name}, your account is currently being reviewed by our admin.
                         Please check back later once your Aadhar verification is complete.
                     </Text>
-                    <TouchableOpacity style={styles.button} onPress={fetchData}>
+                    <TouchableOpacity style={styles.button} onPress={() => fetchData()}>
                         <Text style={styles.buttonText}>Refresh Status</Text>
                     </TouchableOpacity>
                 </View>
@@ -150,37 +197,80 @@ export default function ProviderHome() {
             <Text style={styles.subtitle}>Active Bookings</Text>
 
             <FlatList
-                data={bookings.filter(b => b.status === 'confirmed')}
-                keyExtractor={(item) => item._id}
-                renderItem={({ item }) => (
-                    <View style={styles.card}>
-                        <View style={styles.cardHeader}>
-                            <Text style={styles.serviceText}>{item.service?.name}</Text>
-                            <Text style={styles.statusBadge}>CONFIRMED</Text>
-                        </View>
+                data={bookings.filter(b => b.status === 'confirmed' || b.status === 'in progress')}
+                keyExtractor={(item: Booking) => item._id}
+                refreshControl={
+                    <RefreshControl refreshing={refreshing} onRefresh={() => fetchData(true)} />
+                }
+                renderItem={({ item }: { item: Booking }) => {
+                    const isInProgress = item.status === 'in progress';
+                    return (
+                        <View style={styles.card}>
+                            <View style={styles.cardHeader}>
+                                <Text style={styles.serviceText}>{item.service?.name}</Text>
+                                <Text style={[styles.statusBadge, isInProgress && { backgroundColor: '#e6f7ff', color: '#1890ff' }]}>
+                                    {item.status.toUpperCase()}
+                                </Text>
+                            </View>
 
-                        <Text style={styles.infoText}>👤 Customer: {item.customer?.name}</Text>
-                        <Text style={styles.infoText}>📞 Phone: {item.customer?.phone}</Text>
-                        <View style={styles.addressRow}>
-                            <Text style={[styles.infoText, { flex: 1 }]}>📍 Address: {item.address}</Text>
-                            <TouchableOpacity style={styles.mapLink} onPress={() => openMap(item.address)}>
-                                <Ionicons name="map" size={20} color={Colors.light.brandBlue} />
-                            </TouchableOpacity>
-                        </View>
-                        <Text style={styles.infoText}>📅 Date: {item.date}</Text>
-                        <Text style={styles.infoText}>⏰ Slot: {item.timeSlot}</Text>
-                        <Text style={[styles.infoText, { fontWeight: 'bold', marginTop: 5 }]}>
-                            💰 Amount: ₹{item.pricing.total}
-                        </Text>
+                            <Text style={styles.infoText}>👤 Customer: {item.customer?.name}</Text>
+                            <Text style={styles.infoText}>📞 Phone: {item.customer?.phone}</Text>
+                            <View style={styles.addressRow}>
+                                <Text style={[styles.infoText, { flex: 1 }]}>📍 Address: {item.address}</Text>
+                                <TouchableOpacity style={styles.mapLink} onPress={() => openMap(item.address)}>
+                                    <Ionicons name="map" size={20} color={Colors.light.brandBlue} />
+                                </TouchableOpacity>
+                            </View>
+                            <Text style={styles.infoText}>📅 Date: {item.date}</Text>
+                            <Text style={styles.infoText}>⏰ Slot: {item.timeSlot}</Text>
+                            <Text style={[styles.infoText, { fontWeight: 'bold', marginTop: 5 }]}>
+                                💰 Amount: ₹{item.pricing.total}
+                            </Text>
 
-                        <TouchableOpacity
-                            style={[styles.button, { marginTop: 15 }]}
-                            onPress={() => handleComplete(item._id)}
-                        >
-                            <Text style={styles.buttonText}>Complete Service</Text>
-                        </TouchableOpacity>
-                    </View>
-                )}
+                            {isInProgress && (
+                                <View style={styles.timerContainer}>
+                                    <MaterialCommunityIcons name="timer-outline" size={20} color={Colors.light.brandBlue} />
+                                    <Text style={styles.timerText}>Service in progress...</Text>
+                                </View>
+                            )}
+
+                            {!isInProgress ? (() => {
+                                const startTimeStr = item.timeSlot.split('-')[0].trim();
+                                const scheduledDate = new Date(`${item.date} ${startTimeStr}`);
+                                const now = new Date();
+                                const diffInMinutes = (scheduledDate.getTime() - now.getTime()) / (1000 * 60);
+                                const isTooEarly = diffInMinutes > 20;
+
+                                return (
+                                    <View>
+                                        <TouchableOpacity
+                                            style={[styles.button, { marginTop: 15 }, isTooEarly && { backgroundColor: '#ccc' }]}
+                                            onPress={() => isTooEarly ? Alert.alert('Too Early', `You can only start this service 20 minutes before the scheduled time (${startTimeStr}).`) : handleStart(item._id)}
+                                            disabled={isTooEarly}
+                                        >
+                                            <Text style={styles.buttonText}>
+                                                {isTooEarly ? `Start Service (Locked)` : 'Start Service'}
+                                            </Text>
+                                        </TouchableOpacity>
+                                        {isTooEarly && (
+                                            <Text style={[styles.infoText, { fontSize: 12, color: '#d93025', textAlign: 'center', marginTop: 5 }]}>
+                                                Starts in {Math.floor(diffInMinutes)} mins
+                                            </Text>
+                                        )}
+                                    </View>
+                                );
+                            })() : (
+                                <TouchableOpacity
+                                    style={[styles.button, { marginTop: 15, backgroundColor: '#d93025' }]}
+                                    onPress={() => handleStop(item._id)}
+                                >
+                                    <Text style={styles.buttonText}>Stop Service</Text>
+                                </TouchableOpacity>
+                            )}
+
+                        </View>
+                    );
+                }}
                 ListEmptyComponent={
                     <Text style={styles.emptyText}>No active bookings assigned to you.</Text>
                 }
@@ -354,5 +444,18 @@ const styles = StyleSheet.create({
         marginTop: 40,
         color: '#70757a',
         fontSize: 16,
+    },
+    timerContainer: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#e6f7ff',
+        padding: 10,
+        borderRadius: 8,
+        marginTop: 10,
+    },
+    timerText: {
+        marginLeft: 8,
+        color: '#0050b3',
+        fontWeight: 'bold',
     },
 });

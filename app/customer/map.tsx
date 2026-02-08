@@ -21,24 +21,58 @@ function LocationPicker() {
 
     useEffect(() => {
         (async () => {
-            let { status } = await Location.requestForegroundPermissionsAsync();
-            if (status !== 'granted') {
-                Alert.alert('Permission Denied', 'Please allow location access to continue');
-                setLoading(false);
-                return;
-            }
+            try {
+                let { status } = await Location.requestForegroundPermissionsAsync();
+                if (status !== 'granted') {
+                    Alert.alert('Permission Denied', 'Please allow location access to continue');
+                    setLoading(false);
+                    return;
+                }
 
-            let loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-            const initialLoc = {
-                latitude: loc.coords.latitude,
-                longitude: loc.coords.longitude,
-                latitudeDelta: 0.005,
-                longitudeDelta: 0.005,
-            };
-            setLocation(initialLoc);
-            reverseGeocode(loc.coords.latitude, loc.coords.longitude, true);
-            setLoading(false);
+                // Try to get current position
+                let loc;
+                try {
+                    loc = await Location.getCurrentPositionAsync({ 
+                        accuracy: Location.Accuracy.High
+                    });
+                } catch (e) {
+                    console.warn('getCurrentPositionAsync failed, trying getLastKnownPositionAsync:', e);
+                    loc = await Location.getLastKnownPositionAsync();
+                }
+
+                if (loc) {
+                    const initialLoc = {
+                        latitude: loc.coords.latitude,
+                        longitude: loc.coords.longitude,
+                        latitudeDelta: 0.005,
+                        longitudeDelta: 0.005,
+                    };
+                    setLocation(initialLoc);
+                    reverseGeocode(loc.coords.latitude, loc.coords.longitude, true);
+                } else {
+                    throw new Error('Could not determine location');
+                }
+            } catch (err: any) {
+                console.warn('Initial location fetch failed:', err.message);
+                // Fallback to Pune coordinates if everything fails
+                const fallback = {
+                    latitude: 18.5204, // Pune
+                    longitude: 73.8567,
+                    latitudeDelta: 0.05,
+                    longitudeDelta: 0.05,
+                };
+                setLocation(fallback);
+                reverseGeocode(fallback.latitude, fallback.longitude, true);
+            } finally {
+                setLoading(false);
+            }
         })();
+
+        return () => {
+            if (geocodeTimeoutRef.current) {
+                clearTimeout(geocodeTimeoutRef.current);
+            }
+        };
     }, []);
 
     const reverseGeocode = async (lat: number, lng: number, force = false) => {
@@ -65,28 +99,24 @@ function LocationPicker() {
 
         // Debounce + Throttle
         geocodeTimeoutRef.current = setTimeout(async () => {
-            setAddress('Updating address...');
             try {
                 lastGeocodeTimeRef.current = Date.now();
                 let result = await Location.reverseGeocodeAsync({ latitude: lat, longitude: lng });
+                
                 if (result.length > 0) {
                     const addr = result[0];
                     const fullAddr = [addr.name, addr.street, addr.city, addr.region]
                         .filter(Boolean)
                         .join(', ');
                     setAddress(fullAddr || 'Address found');
-                    setCity(addr.city || '');
+                    setCity(addr.city || addr.region || '');
                     lastCoordsRef.current = { latitude: lat, longitude: lng };
                 } else {
                     setAddress(`Lat: ${lat.toFixed(4)}, Lng: ${lng.toFixed(4)} (Address not found)`);
                 }
             } catch (e: any) {
                 console.warn('Geocoding error:', e.message);
-                if (e.message?.includes('rate limit')) {
-                    setAddress('Rate limit hit. Drag pin to retry in a moment.');
-                } else {
-                    setAddress('Address temporarily unavailable');
-                }
+                setAddress('Address temporarily unavailable');
             }
         }, waitTime);
     };
@@ -109,16 +139,30 @@ function LocationPicker() {
             return;
         }
 
-        saveLocation(finalCity);
+        const normalizedCity = finalCity.toLowerCase().includes('pimpri') ? 'Pune' : finalCity;
+        saveLocation(normalizedCity);
     };
 
     const saveLocation = async (selectedCity: string) => {
-        await AsyncStorage.setItem('location', JSON.stringify({ lat: location.latitude, lng: location.longitude }));
-        await AsyncStorage.setItem('address', address);
-        await AsyncStorage.setItem('city', selectedCity);
+        try {
+            if (!location) return;
+            
+            await AsyncStorage.setItem('location', JSON.stringify({ 
+                latitude: location.latitude, 
+                longitude: location.longitude 
+            }));
+            await AsyncStorage.setItem('address', address);
+            await AsyncStorage.setItem('city', selectedCity);
 
-        Alert.alert('Location Set', `Selected: ${selectedCity}`);
-        router.back();
+            Alert.alert(
+                'Location Set', 
+                `Selected: ${selectedCity}`,
+                [{ text: 'OK', onPress: () => router.back() }]
+            );
+        } catch (error) {
+            console.error('Save Location Error:', error);
+            Alert.alert('Error', 'Failed to save location. Please try again.');
+        }
     };
 
     if (loading) return <ActivityIndicator style={{ flex: 1 }} />;

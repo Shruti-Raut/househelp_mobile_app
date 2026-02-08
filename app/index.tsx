@@ -1,66 +1,103 @@
 import React, { useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, Image } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import axios from 'axios';
 import { Colors } from '@/constants/theme';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Animated, { FadeInUp, FadeInDown, BounceIn } from 'react-native-reanimated';
+import { registerForPushNotificationsAsync, updatePushTokenOnBackend } from '@/services/notificationService';
 
 import CONFIG from '@/constants/Config';
 
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 export default function LoginScreen() {
     const [phone, setPhone] = useState('');
     const [password, setPassword] = useState('');
     const [loading, setLoading] = useState(false);
+    const [checkingSession, setCheckingSession] = useState(true);
+    const [showPassword, setShowPassword] = useState(false);
     const router = useRouter();
 
-    const handleLogin = async () => {
-        if (!phone || !password) {
-            Alert.alert('Error', 'Please enter phone and password');
-            return;
-        }
+    React.useEffect(() => {
+        const checkSession = async () => {
+            try {
+                const token = await AsyncStorage.getItem('token');
+                const userStr = await AsyncStorage.getItem('user');
+                
+                if (token && userStr) {
+                    const user = JSON.parse(userStr);
+                    if (user.role === 'customer') {
+                        router.replace('/customer' as any);
+                    } else if (user.role === 'provider') {
+                        router.replace('/provider' as any);
+                    }
+                }
+            } catch (err) {
+                console.error('Session check error:', err);
+            } finally {
+                setCheckingSession(false);
+            }
+        };
+        checkSession();
+    }, []);
 
+
+    const handleLogin = async () => {
+        if (!phone || !password) return Alert.alert('Error', 'Please fill all fields');
         setLoading(true);
         try {
-            console.log(`Attempting login at: ${API_URL}/auth/login`);
             const res = await axios.post(`${API_URL}/auth/login`, { phone, password });
             const { token, user } = res.data;
-            console.log('Login successful');
-
             await AsyncStorage.setItem('token', token);
             await AsyncStorage.setItem('user', JSON.stringify(user));
-
-            Alert.alert('Success', `Welcome back, ${user.name}!`);
 
             if (user.role === 'customer') {
                 router.replace('/customer' as any);
             } else if (user.role === 'provider') {
                 router.replace('/provider' as any);
             }
+
+            // Register for push notifications
+            try {
+                const pushToken = await registerForPushNotificationsAsync();
+                if (pushToken) {
+                    await updatePushTokenOnBackend(pushToken);
+                }
+            } catch (notifErr) {
+                console.warn('Notification registration failed:', notifErr);
+            }
+
         } catch (err: any) {
-            console.error('Login Error:', err);
-            if (err.code) console.error('Error Code:', err.code);
-            if (err.message) console.error('Error Message:', err.message);
-            const msg = err.response?.data?.message || 'Invalid credentials';
-            Alert.alert('Login Failed', `${msg} (${err.message})`);
+            Alert.alert('Login Failed', err.response?.data?.message || 'Invalid credentials');
         } finally {
             setLoading(false);
         }
     };
 
+    if (checkingSession) {
+
+        return (
+            <View style={[styles.container, { justifyContent: 'center', alignItems: 'center' }]}>
+                <ActivityIndicator size="large" color={Colors.light.brandBlue} />
+            </View>
+        );
+    }
+
     return (
         <View style={styles.container}>
             <Animated.View entering={FadeInUp.duration(1000)} style={styles.card}>
-                <Animated.Image
+                <Animated.Image 
                     entering={BounceIn.delay(500)}
-                    source={require('@/assets/images/NEATO.png')}
-                    style={styles.logo}
+                    source={require('@/assets/images/NEATO.png')} 
+                    style={styles.logo} 
                     resizeMode="contain"
                 />
-                <Animated.Text entering={FadeInDown.delay(800)} style={styles.title}>NEATO</Animated.Text>
-                <Text style={styles.subtitle}>Welcome back!</Text>
+                <Animated.Text entering={FadeInDown.delay(700)} style={styles.title}>Welcome Back</Animated.Text>
+                <Animated.Text entering={FadeInDown.delay(900)} style={styles.subtitle}>
+                    Login with your phone & password
+                </Animated.Text>
 
                 <TextInput
                     style={styles.input}
@@ -71,18 +108,30 @@ export default function LoginScreen() {
                     placeholderTextColor="#888"
                 />
 
-                <TextInput
-                    style={styles.input}
-                    placeholder="Password"
-                    value={password}
-                    onChangeText={setPassword}
-                    secureTextEntry
-                    placeholderTextColor="#888"
-                />
+                <View style={styles.passwordContainer}>
+                    <TextInput
+                        style={styles.passwordInput}
+                        placeholder="Password"
+                        value={password}
+                        onChangeText={setPassword}
+                        secureTextEntry={!showPassword}
+                        placeholderTextColor="#888"
+                    />
+                    <TouchableOpacity 
+                        style={styles.eyeIcon} 
+                        onPress={() => setShowPassword(!showPassword)}
+                    >
+                        <Ionicons 
+                            name={showPassword ? "eye-off" : "eye"} 
+                            size={24} 
+                            color="#888" 
+                        />
+                    </TouchableOpacity>
+                </View>
 
-                <TouchableOpacity
-                    style={styles.button}
-                    onPress={handleLogin}
+                <TouchableOpacity 
+                    style={styles.button} 
+                    onPress={handleLogin} 
                     disabled={loading}
                 >
                     {loading ? (
@@ -145,6 +194,26 @@ const styles = StyleSheet.create({
         borderRadius: 10,
         marginBottom: 15,
         fontSize: 16,
+        color: '#000',
+    },
+    passwordContainer: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#f9f9f9',
+        borderWidth: 1,
+        borderColor: '#eee',
+        borderRadius: 10,
+        marginBottom: 20,
+    },
+    passwordInput: {
+        flex: 1,
+        padding: 15,
+        fontSize: 16,
+        color: '#000',
+    },
+    eyeIcon: {
+        padding: 10,
     },
     button: {
         width: '100%',

@@ -9,6 +9,8 @@ import Animated, { FadeInUp, BounceIn } from 'react-native-reanimated';
 import { Colors } from '@/constants/theme';
 import React, { useEffect, useState } from 'react';
 
+import { registerForPushNotificationsAsync, setupNotificationHandlers, updatePushTokenOnBackend } from '@/services/notificationService';
+
 export default function RootLayout() {
   const colorScheme = useColorScheme();
   const [isReady, setIsReady] = useState(false);
@@ -17,6 +19,7 @@ export default function RootLayout() {
   useEffect(() => {
     const prepare = async () => {
       try {
+        setupNotificationHandlers();
         const token = await AsyncStorage.getItem('token');
         const userStr = await AsyncStorage.getItem('user');
         
@@ -26,6 +29,31 @@ export default function RootLayout() {
             setInitialRoute('customer/index');
           } else if (user.role === 'provider') {
             setInitialRoute('provider/index');
+            // Update provider location on start
+            try {
+              const { status } = await require('expo-location').requestForegroundPermissionsAsync();
+              if (status === 'granted') {
+                const loc = await require('expo-location').getCurrentPositionAsync({});
+                const config = require('@/constants/Config').default;
+                const url = config.API_URL.endsWith('/') ? config.API_URL.slice(0, -1) : config.API_URL;
+                const axios = require('axios');
+                await axios.patch(`${url}/auth/location`, {
+                  lat: loc.coords.latitude,
+                  lng: loc.coords.longitude
+                }, {
+                  headers: { Authorization: `Bearer ${token}` }
+                });
+                console.log('Provider location updated on start');
+              }
+            } catch (locErr) {
+              console.warn('Failed to update provider location on start:', locErr);
+            }
+          }
+
+          // Register for push notifications and update backend
+          const pushToken = await registerForPushNotificationsAsync();
+          if (pushToken) {
+            await updatePushTokenOnBackend(pushToken);
           }
         }
       } catch (e) {

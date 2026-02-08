@@ -1,12 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Switch, Alert, Image } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Switch, Alert, Image, Modal, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons, FontAwesome5 } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import axios from 'axios';
 import { Colors } from '@/constants/theme';
+import CONFIG from '@/constants/Config';
+
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 export default function ProviderSettings() {
     const [user, setUser] = useState<any>(null);
+    const [workingHours, setWorkingHours] = useState({ start: '08:00', end: '20:00' });
+    const [isEditingHours, setIsEditingHours] = useState(false);
     const router = useRouter();
 
     useEffect(() => {
@@ -14,14 +20,46 @@ export default function ProviderSettings() {
     }, []);
 
     const loadUser = async () => {
-        const userStr = await AsyncStorage.getItem('user');
-        if (userStr) setUser(JSON.parse(userStr));
+        try {
+            const token = await AsyncStorage.getItem('token');
+            const res = await axios.get(`${API_URL}/auth/me`, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            setUser(res.data);
+            if (res.data.workingHours) {
+                setWorkingHours(res.data.workingHours);
+            }
+        } catch (err) {
+            const userStr = await AsyncStorage.getItem('user');
+            if (userStr) setUser(JSON.parse(userStr));
+            console.error('Fetch User Error:', err);
+        }
+    };
+
+    const handleSaveHours = async () => {
+        try {
+            const token = await AsyncStorage.getItem('token');
+            await axios.patch(`${API_URL}/auth/working-hours`, workingHours, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            Alert.alert('Success', 'Working hours updated successfully.');
+            setIsEditingHours(false);
+            loadUser();
+        } catch (err) {
+            Alert.alert('Error', 'Failed to update working hours.');
+            console.error(err);
+        }
     };
 
     const handleLogout = async () => {
         await AsyncStorage.clear();
         router.replace('/');
     };
+
+    const hoursOptions = Array.from({ length: 24 }, (_, i) => {
+        const h = i.toString().padStart(2, '0');
+        return `${h}:00`;
+    });
 
     return (
         <ScrollView style={styles.container}>
@@ -59,6 +97,17 @@ export default function ProviderSettings() {
 
             <View style={styles.section}>
                 <Text style={styles.sectionTitle}>Business Settings</Text>
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => setIsEditingHours(true)}>
+                    <View style={styles.menuLabel}>
+                        <Ionicons name="time-outline" size={20} color={Colors.light.brandBlue} />
+                        <Text style={styles.menuText}>Working Hours</Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                        <Text style={styles.menuValueText}>{workingHours.start} - {workingHours.end}</Text>
+                        <Ionicons name="chevron-forward" size={18} color="#999" />
+                    </View>
+                </TouchableOpacity>
 
                 <TouchableOpacity style={styles.menuItem} onPress={() => router.push('/provider/history')}>
                     <View style={styles.menuLabel}>
@@ -112,6 +161,50 @@ export default function ProviderSettings() {
             </View>
 
             <Text style={styles.versionText}>Househelp Partner v1.0.0</Text>
+
+            {/* Hours Selection Modal */}
+            <Modal visible={isEditingHours} transparent animationType="slide">
+                <View style={styles.modalOverlay}>
+                    <View style={styles.modalContent}>
+                        <Text style={styles.modalTitle}>Set Working Hours</Text>
+                        
+                        <Text style={styles.modalLabel}>Start Time</Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.hoursScroll}>
+                            {hoursOptions.map(h => (
+                                <TouchableOpacity 
+                                    key={h} 
+                                    onPress={() => setWorkingHours({ ...workingHours, start: h })}
+                                    style={[styles.hourChip, workingHours.start === h && styles.hourChipActive]}
+                                >
+                                    <Text style={[styles.hourText, workingHours.start === h && styles.hourTextActive]}>{h}</Text>
+                                </TouchableOpacity>
+                            ))}
+                        </ScrollView>
+
+                        <Text style={styles.modalLabel}>End Time</Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.hoursScroll}>
+                            {hoursOptions.map(h => (
+                                <TouchableOpacity 
+                                    key={h} 
+                                    onPress={() => setWorkingHours({ ...workingHours, end: h })}
+                                    style={[styles.hourChip, workingHours.end === h && styles.hourChipActive]}
+                                >
+                                    <Text style={[styles.hourText, workingHours.end === h && styles.hourTextActive]}>{h}</Text>
+                                </TouchableOpacity>
+                            ))}
+                        </ScrollView>
+
+                        <View style={styles.modalActions}>
+                            <TouchableOpacity style={styles.cancelButton} onPress={() => setIsEditingHours(false)}>
+                                <Text style={styles.cancelButtonText}>Cancel</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity style={styles.saveButton} onPress={handleSaveHours}>
+                                <Text style={styles.saveButtonText}>Save Changes</Text>
+                            </TouchableOpacity>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
         </ScrollView>
     );
 }
@@ -234,6 +327,11 @@ const styles = StyleSheet.create({
         color: Colors.light.brandGreen,
         fontWeight: 'bold',
     },
+    menuValueText: {
+        fontSize: 14,
+        color: '#666',
+        marginRight: 5,
+    },
     giftCard: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -270,5 +368,81 @@ const styles = StyleSheet.create({
         marginBottom: 50,
         color: '#bbb',
         fontSize: 12,
+    },
+    modalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0,0,0,0.5)',
+        justifyContent: 'flex-end',
+    },
+    modalContent: {
+        backgroundColor: '#fff',
+        borderTopLeftRadius: 25,
+        borderTopRightRadius: 25,
+        padding: 25,
+        maxHeight: '80%',
+    },
+    modalTitle: {
+        fontSize: 20,
+        fontWeight: 'bold',
+        color: '#333',
+        marginBottom: 20,
+    },
+    modalLabel: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#999',
+        textTransform: 'uppercase',
+        marginTop: 15,
+        marginBottom: 10,
+    },
+    hoursScroll: {
+        flexGrow: 0,
+        marginBottom: 10,
+    },
+    hourChip: {
+        paddingHorizontal: 15,
+        paddingVertical: 8,
+        borderRadius: 20,
+        backgroundColor: '#f5f5f5',
+        marginRight: 10,
+        borderWidth: 1,
+        borderColor: '#eee',
+    },
+    hourChipActive: {
+        backgroundColor: Colors.light.brandBlue,
+        borderColor: Colors.light.brandBlue,
+    },
+    hourText: {
+        color: '#333',
+        fontWeight: '500',
+    },
+    hourTextActive: {
+        color: '#fff',
+    },
+    modalActions: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        marginTop: 30,
+        marginBottom: 20,
+    },
+    cancelButton: {
+        flex: 1,
+        paddingVertical: 15,
+        alignItems: 'center',
+    },
+    cancelButtonText: {
+        color: '#999',
+        fontWeight: 'bold',
+    },
+    saveButton: {
+        flex: 2,
+        backgroundColor: Colors.light.brandBlue,
+        paddingVertical: 15,
+        borderRadius: 12,
+        alignItems: 'center',
+    },
+    saveButtonText: {
+        color: '#fff',
+        fontWeight: 'bold',
     },
 });

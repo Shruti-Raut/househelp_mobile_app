@@ -1,17 +1,35 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView, FlatList, Image, Dimensions, StatusBar, Alert, ActivityIndicator } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView, FlatList, Image, Dimensions, StatusBar, Alert, ActivityIndicator, RefreshControl } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as ExpoLocation from 'expo-location';
 import axios from 'axios';
 import Animated, { ZoomIn } from 'react-native-reanimated';
 import { Colors } from '@/constants/theme';
 
 import CONFIG from '@/constants/Config';
 
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 const { width } = Dimensions.get('window');
+
+// Helper to get full image URL
+const getImageUrl = (path: string) => {
+    if (!path) return '';
+    
+    // Support Google Drive links by converting them to direct view links
+    if (path.includes('drive.google.com')) {
+        const match = path.match(/\/d\/(.+?)\//);
+        if (match && match[1]) {
+            return `https://drive.google.com/uc?export=view&id=${match[1]}`;
+        }
+    }
+
+    if (path.startsWith('http')) return path;
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    return `${API_URL}${normalizedPath}`;
+};
 
 interface Service {
     _id: string;
@@ -19,12 +37,14 @@ interface Service {
     images: string[];
     pricing: { timeSlot: string; price: number }[];
     cities: string[];
+    type?: 'standard' | 'pack';
 }
 
 export default function CustomerHome() {
     const [services, setServices] = useState<Service[]>([]);
     const [locationName, setLocationName] = useState('Select Location');
     const [fetching, setFetching] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
     const router = useRouter();
 
     useFocusEffect(
@@ -41,27 +61,95 @@ export default function CustomerHome() {
 
     const loadUserLocation = async () => {
         const addr = await AsyncStorage.getItem('address');
-        if (addr) setLocationName(addr);
+        const city = await AsyncStorage.getItem('city');
+        const lat = await AsyncStorage.getItem('lastLat');
+        const lng = await AsyncStorage.getItem('lastLng');
+
+        if (addr) {
+            setLocationName(addr);
+        }
+        
+        if (!city) {
+            // Try to auto-detect once
+            setFetching(true);
+            try {
+                const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
+                if (status === 'granted') {
+                    const loc = await ExpoLocation.getCurrentPositionAsync({});
+                    const reverse = await ExpoLocation.reverseGeocodeAsync({
+                        latitude: loc.coords.latitude,
+                        longitude: loc.coords.longitude
+                    });
+                    if (reverse.length > 0) {
+                        const detectedCity = reverse[0].city || reverse[0].region || 'Pune';
+                        const normalized = detectedCity.toLowerCase().includes('pimpri') ? 'Pune' : detectedCity;
+                        
+                        const fullAddr = [reverse[0].name, reverse[0].street, reverse[0].city]
+                            .filter(Boolean).join(', ');
+
+                        await AsyncStorage.setItem('city', normalized);
+                        await AsyncStorage.setItem('address', fullAddr);
+                        await AsyncStorage.setItem('location', JSON.stringify({
+                            latitude: loc.coords.latitude,
+                            longitude: loc.coords.longitude
+                        }));
+                        setLocationName(fullAddr);
+                        // Refresh services
+                        fetchServices(); 
+                    }
+                } else {
+                    router.push('/customer/map');
+                }
+            } catch (e) {
+                console.error('Auto-detect on home failed:', e);
+                router.push('/customer/map');
+            } finally {
+                setFetching(false);
+            }
+        }
     };
 
-    const fetchServices = async () => {
+    const fetchServices = async (isRefreshing = false) => {
+        if (!isRefreshing) setFetching(true);
+        else setRefreshing(true);
         try {
             const city = await AsyncStorage.getItem('city') || 'Pune';
-            const res = await axios.get(`${API_URL}/services?city=${city}`);
+            const locationStr = await AsyncStorage.getItem('location');
+            let lat, lng;
+            
+            if (locationStr) {
+                const loc = JSON.parse(locationStr);
+                lat = loc.latitude;
+                lng = loc.longitude;
+            }
+
+            let url = `${API_URL}/services?city=${city}`;
+            if (lat && lng) {
+                url = `${API_URL}/services?lat=${lat}&lng=${lng}`;
+            }
+
+            const res = await axios.get(url);
             setServices(res.data);
             if (res.data.length === 0) {
-                console.log(`No services found for city: ${city}`);
+                console.log(`No services found for: ${lat ? `Lat:${lat}, Lng:${lng}` : city}`);
             }
         } catch (err: any) {
             console.error('Fetch Services Error:', err);
-            Alert.alert('Network Error', `Unable to load services for ${API_URL}. Please check your connection.`);
+            Alert.alert('Network Error', `Unable to load services. Please check your connection.`);
             if (err.response?.status === 403 || err.response?.status === 401) {
                 await AsyncStorage.clear();
                 router.replace('/');
             }
         } finally {
             setFetching(false);
+            setRefreshing(false);
         }
+    };
+
+    const [imageErrors, setImageErrors] = useState<Record<string, boolean>>({});
+
+    const handleImageError = (id: string) => {
+        setImageErrors(prev => ({ ...prev, [id]: true }));
     };
 
     const renderServiceCard = ({ item, index }: { item: Service, index: number }) => (
@@ -71,11 +159,22 @@ export default function CustomerHome() {
         >
             <TouchableOpacity
                 style={styles.serviceItem}
-                onPress={() => router.push(`/customer/service/${item._id}` as any)}
+                onPress={() => {
+                    if (item.type === 'pack') {
+                        router.push(`/customer/insta-help/${item._id}` as any);
+                    } else {
+                        router.push(`/customer/service/${item._id}` as any);
+                    }
+                }}
             >
                 <View style={styles.imageContainer}>
-                    {item.images.length > 0 ? (
-                        <Image source={{ uri: `${API_URL}${item.images[0]}` }} style={styles.serviceIcon} resizeMode="contain" />
+                    {item.images.length > 0 && !imageErrors[item._id] ? (
+                        <Image 
+                            source={{ uri: getImageUrl(item.images[0]) }} 
+                            style={styles.serviceIcon} 
+                            resizeMode="contain" 
+                            onError={() => handleImageError(item._id)}
+                        />
                     ) : (
                         <Ionicons name="construct" size={40} color={Colors.light.brandBlue} />
                     )}
@@ -111,7 +210,13 @@ export default function CustomerHome() {
                 </View>
             </View>
 
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+            <ScrollView 
+                showsVerticalScrollIndicator={false} 
+                contentContainerStyle={styles.scrollContent}
+                refreshControl={
+                    <RefreshControl refreshing={refreshing} onRefresh={() => fetchServices(true)} />
+                }
+            >
 
                 <Text style={styles.sectionTitle}>Our Services</Text>
 
@@ -133,7 +238,7 @@ export default function CustomerHome() {
                             <View style={styles.emptyContainer}>
                                 <Ionicons name="alert-circle-outline" size={48} color={Colors.light.brandBlue} style={{ opacity: 0.5 }} />
                                 <Text style={styles.emptyText}>No services available in this city yet.</Text>
-                                <TouchableOpacity style={styles.retryButton} onPress={fetchServices}>
+                                <TouchableOpacity style={styles.retryButton} onPress={() => fetchServices(false)}>
                                     <Text style={styles.retryText}>Retry</Text>
                                 </TouchableOpacity>
                             </View>

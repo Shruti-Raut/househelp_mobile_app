@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image, Dimensions, ActivityIndicator, Alert, TextInput } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image, Dimensions, ActivityIndicator, Alert, TextInput, RefreshControl } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -8,9 +8,26 @@ import Animated, { FadeInUp, FadeInDown, FadeIn, BounceIn } from 'react-native-r
 import { Colors } from '@/constants/theme';
 
 import CONFIG from '@/constants/Config';
+import { scheduleBookingAlarms } from '@/services/alarmService';
 
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 const { width } = Dimensions.get('window');
+
+const getImageUrl = (path: string) => {
+    if (!path) return '';
+    
+    // Support Google Drive links by converting them to direct view links
+    if (path.includes('drive.google.com')) {
+        const match = path.match(/\/d\/(.+?)\//);
+        if (match && match[1]) {
+            return `https://drive.google.com/uc?export=view&id=${match[1]}`;
+        }
+    }
+
+    if (path.startsWith('http')) return path;
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    return `${API_URL}${normalizedPath}`;
+};
 
 interface Task {
     name: string;
@@ -21,19 +38,40 @@ interface Service {
     _id: string;
     name: string;
     images: string[];
-    pricing: { timeSlot: string; price: number }[];
+    pricing: { startTime: string; endTime: string; price: number }[];
     tasks: Task[];
     exclusions: string[];
+    baseDuration: number;
 }
 
 export default function ServiceDetails() {
     const { id } = useLocalSearchParams();
     const [service, setService] = useState<Service | null>(null);
     const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
     const [bookingLoading, setBookingLoading] = useState(false);
+    const [availableSlots, setAvailableSlots] = useState<{ timeSlot: string; price: number; isAvailable: boolean }[]>([]);
+    const [fetchingAvailability, setFetchingAvailability] = useState(false);
     const [selectedSlot, setSelectedSlot] = useState<string | null>(null);
     const [address, setAddress] = useState('');
-    const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+    const getISTDate = (offset = 0) => {
+        const d = new Date();
+        const istOffset = 5.5 * 60 * 60 * 1000;
+        const targetDate = new Date(d.getTime() + istOffset + (offset * 24 * 60 * 60 * 1000));
+        return targetDate.toISOString().split('T')[0];
+    };
+
+    const formatDate = (offset: number) => {
+        const d = new Date();
+        const istOffset = 5.5 * 60 * 60 * 1000;
+        const targetDate = new Date(d.getTime() + istOffset + (offset * 24 * 60 * 60 * 1000));
+        if (offset === 0) return 'Today';
+        if (offset === 1) return 'Tomorrow';
+        return targetDate.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+    };
+
+    const [date, setDate] = useState(getISTDate());
+    const [dateOffset, setDateOffset] = useState(0);
     const router = useRouter();
 
     useEffect(() => {
@@ -41,23 +79,87 @@ export default function ServiceDetails() {
         loadStoredInfo();
     }, [id]);
 
+    useEffect(() => {
+        if (service && date) {
+            fetchAvailability();
+        }
+    }, [service, date]);
+
+    const fetchAvailability = async () => {
+        let latitude, longitude;
+        try {
+            const locStr = await AsyncStorage.getItem('location');
+            if (locStr) {
+                const loc = JSON.parse(locStr);
+                latitude = loc.latitude;
+                longitude = loc.longitude;
+            } else {
+                // Fallback to separate keys if available
+                const lat = await AsyncStorage.getItem('lastLat');
+                const lng = await AsyncStorage.getItem('lastLng');
+                if (lat && lng) {
+                    latitude = parseFloat(lat);
+                    longitude = parseFloat(lng);
+                }
+            }
+        } catch (e) {
+            console.error('Location parse error:', e);
+        }
+
+        if (!latitude || !longitude) {
+            console.warn('Blocking Availability: Missing coords');
+            return;
+        }
+
+        setFetchingAvailability(true);
+        console.log(`Fetching availability for ${service?.name} at ${latitude}, ${longitude}`);
+        try {
+            const res = await axios.get(`${API_URL}/services/${id}/availability`, {
+                params: { date, lat: latitude, lng: longitude }
+            });
+            console.log(`Found ${res.data.availability?.length} slots`);
+            setAvailableSlots(res.data.availability || []);
+            // Auto-select first available slot if nothing selected
+            if (res.data.availability && res.data.availability.length > 0 && !selectedSlot) {
+                const firstAvailable = res.data.availability.find((s: any) => s.isAvailable);
+                if (firstAvailable) setSelectedSlot(firstAvailable.timeSlot);
+            }
+        } catch (err: any) {
+            console.error('Fetch Availability Error:', err);
+            Alert.alert('Error', 'Unable to fetch availability. Please check your connection.');
+        } finally {
+            setFetchingAvailability(false);
+        }
+    };
+
     const loadStoredInfo = async () => {
         const addr = await AsyncStorage.getItem('address');
         if (addr) setAddress(addr);
     };
 
-    const fetchService = async () => {
+    const fetchService = async (isRefreshing = false) => {
+        if (!isRefreshing) setLoading(true);
         try {
             const res = await axios.get(`${API_URL}/services`);
             const found = res.data.find((s: any) => s._id === id);
             setService(found);
-            if (found && found.pricing.length > 0) {
-                setSelectedSlot(found.pricing[0].timeSlot);
-            }
+            // Default slot selection is now handled by fetchAvailability
         } catch (err) {
             console.error(err);
         } finally {
-            setLoading(false);
+            if (!isRefreshing) setLoading(false);
+        }
+    };
+
+    const handleRefresh = async () => {
+        setRefreshing(true);
+        try {
+            await Promise.all([
+                fetchService(true),
+                fetchAvailability()
+            ]);
+        } finally {
+            setRefreshing(false);
         }
     };
 
@@ -74,7 +176,7 @@ export default function ServiceDetails() {
             const locStr = await AsyncStorage.getItem('location');
             const location = locStr ? JSON.parse(locStr) : undefined;
 
-            await axios.post(`${API_URL}/bookings`, {
+            const response = await axios.post(`${API_URL}/bookings`, {
                 serviceId: id,
                 address,
                 city: city || 'Your City',
@@ -84,6 +186,11 @@ export default function ServiceDetails() {
             }, {
                 headers: { Authorization: `Bearer ${token}` }
             });
+
+            // Schedule alarm for the new booking
+            if (response.data.booking) {
+                scheduleBookingAlarms(response.data.booking as any).catch(e => console.error('Alarm schedule failed:', e));
+            }
 
             Alert.alert('Success', 'Booking confirmed!');
             router.push('/customer/history');
@@ -114,14 +221,23 @@ export default function ServiceDetails() {
                 </TouchableOpacity>
             </View>
 
-            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <ScrollView 
+                contentContainerStyle={styles.scrollContent} 
+                showsVerticalScrollIndicator={false}
+                refreshControl={
+                    <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />
+                }
+            >
                 <Animated.Text entering={FadeInDown} style={styles.mainTitle}>One help who can do it all</Animated.Text>
 
                 {/* Sub-services Grid (Mocking from images) */}
                 <Animated.View entering={FadeInUp.delay(200)} style={styles.subGrid}>
                     {service.images.slice(0, 6).map((img, idx) => (
                         <View key={idx} style={styles.subItem}>
-                            <Image source={{ uri: `${API_URL}${img}` }} style={styles.subImage} />
+                            <Image 
+                                source={{ uri: getImageUrl(img) }} 
+                                style={styles.subImage} 
+                            />
                             <Text style={styles.subName}>{service.name.split(' ')[0]} Part {idx + 1}</Text>
                         </View>
                     ))}
@@ -180,19 +296,61 @@ export default function ServiceDetails() {
                         placeholder="Complete address"
                     />
 
-                    <Text style={styles.label}>Pick Duration (24-hour availability)</Text>
-                    <View style={styles.slotGrid}>
-                        {service.pricing.map((p, idx) => (
+                    <Text style={styles.label}>Select Date</Text>
+                    <View style={styles.dateSelector}>
+                        {[0, 1, 2].map((offset) => (
                             <TouchableOpacity
-                                key={idx}
-                                style={[styles.slotCard, selectedSlot === p.timeSlot && styles.slotCardActive]}
-                                onPress={() => setSelectedSlot(p.timeSlot)}
+                                key={offset}
+                                style={[
+                                    styles.dateChip,
+                                    dateOffset === offset && styles.dateChipActive
+                                ]}
+                                onPress={() => {
+                                    setDateOffset(offset);
+                                    setDate(getISTDate(offset));
+                                    setSelectedSlot(null); // Reset slot on date change
+                                }}
                             >
-                                <Text style={[styles.slotName, selectedSlot === p.timeSlot && styles.slotTextActive]}>{p.timeSlot}</Text>
-                                <Text style={[styles.slotPrice, selectedSlot === p.timeSlot && styles.slotTextActive]}>₹{p.price}</Text>
+                                <Text style={[
+                                    styles.dateChipText,
+                                    dateOffset === offset && styles.dateChipTextActive
+                                ]}>{formatDate(offset)}</Text>
                             </TouchableOpacity>
                         ))}
                     </View>
+
+                    <Text style={styles.label}>Pick Duration (24-hour availability)</Text>
+                    {fetchingAvailability ? (
+                        <ActivityIndicator color={Colors.light.brandBlue} size="small" style={{ marginVertical: 10 }} />
+                    ) : (
+                        <View style={styles.slotGrid}>
+                            {availableSlots.map((p, idx) => (
+                                <TouchableOpacity
+                                    key={idx}
+                                    style={[
+                                        styles.slotCard, 
+                                        selectedSlot === p.timeSlot && styles.slotCardActive,
+                                        !p.isAvailable && styles.slotCardDisabled
+                                    ]}
+                                    onPress={() => p.isAvailable && setSelectedSlot(p.timeSlot)}
+                                    disabled={!p.isAvailable}
+                                >
+                                    <Text style={[
+                                        styles.slotName, 
+                                        selectedSlot === p.timeSlot && styles.slotTextActive,
+                                        !p.isAvailable && styles.slotTextDisabled
+                                    ]}>{p.timeSlot}</Text>
+                                    <Text style={[
+                                        styles.slotPrice, 
+                                        selectedSlot === p.timeSlot && styles.slotTextActive,
+                                        !p.isAvailable && styles.slotTextDisabled
+                                    ]}>
+                                        {p.isAvailable ? `₹${p.price}` : 'Booked'}
+                                    </Text>
+                                </TouchableOpacity>
+                            ))}
+                        </View>
+                    )}
                 </Animated.View>
 
             </ScrollView>
@@ -201,16 +359,16 @@ export default function ServiceDetails() {
                 <View style={styles.priceBreakdown}>
                     <View style={styles.priceRow}>
                         <Text style={styles.priceLabel}>Base Price</Text>
-                        <Text style={styles.priceValue}>₹{service.pricing.find(p => p.timeSlot === selectedSlot)?.price || 0}</Text>
+                        <Text style={styles.priceValue}>₹{availableSlots.find(s => s.timeSlot === selectedSlot)?.price || 0}</Text>
                     </View>
                     <View style={styles.priceRow}>
                         <Text style={styles.priceLabel}>Tax (18%)</Text>
-                        <Text style={styles.priceValue}>₹{Math.round((service.pricing.find(p => p.timeSlot === selectedSlot)?.price || 0) * 0.18)}</Text>
+                        <Text style={styles.priceValue}>₹{Math.round((availableSlots.find(s => s.timeSlot === selectedSlot)?.price || 0) * 0.18)}</Text>
                     </View>
                     <View style={[styles.priceRow, { borderTopWidth: 1, borderTopColor: '#eee', paddingTop: 5, marginTop: 5 }]}>
                         <Text style={[styles.priceLabel, { fontWeight: 'bold', color: '#000' }]}>Total</Text>
                         <Text style={[styles.priceValue, { fontWeight: 'bold', color: Colors.light.brandBlue, fontSize: 18 }]}>
-                            ₹{Math.round((service.pricing.find(p => p.timeSlot === selectedSlot)?.price || 0) * 1.18)}
+                            ₹{Math.round((availableSlots.find(s => s.timeSlot === selectedSlot)?.price || 0) * 1.18)}
                         </Text>
                     </View>
                 </View>
@@ -238,7 +396,7 @@ const styles = StyleSheet.create({
     },
     scrollContent: {
         paddingHorizontal: 20,
-        paddingBottom: 120,
+        paddingBottom: 180,
     },
     mainTitle: {
         fontSize: 24,
@@ -357,25 +515,52 @@ const styles = StyleSheet.create({
         fontSize: 16,
         marginBottom: 15,
     },
+    dateSelector: {
+        flexDirection: 'row',
+        gap: 10,
+        marginBottom: 20,
+    },
+    dateChip: {
+        paddingHorizontal: 15,
+        paddingVertical: 10,
+        borderRadius: 20,
+        borderWidth: 1,
+        borderColor: '#ddd',
+        backgroundColor: '#f9f9f9',
+    },
+    dateChipActive: {
+        backgroundColor: Colors.light.brandBlue,
+        borderColor: Colors.light.brandBlue,
+    },
+    dateChipText: {
+        fontSize: 14,
+        color: '#444',
+        fontWeight: '500',
+    },
+    dateChipTextActive: {
+        color: '#fff',
+        fontWeight: 'bold',
+    },
     slotGrid: {
         flexDirection: 'row',
         flexWrap: 'wrap',
         gap: 10,
     },
     slotCard: {
-        width: (width - 60) / 2,
-        padding: 15,
+        width: (width - 50) / 2,
+        padding: 12,
         borderRadius: 12,
         borderWidth: 1,
         borderColor: '#ddd',
         alignItems: 'center',
+        justifyContent: 'center',
     },
     slotCardActive: {
         backgroundColor: Colors.light.brandBlue,
         borderColor: Colors.light.brandBlue,
     },
     slotName: {
-        fontSize: 14,
+        fontSize: 13,
         fontWeight: '600',
         color: '#333',
     },
@@ -383,9 +568,18 @@ const styles = StyleSheet.create({
         fontSize: 12,
         color: '#666',
         marginTop: 4,
+        fontWeight: 'bold',
     },
     slotTextActive: {
         color: '#fff',
+    },
+    slotCardDisabled: {
+        backgroundColor: '#f0f0f0',
+        borderColor: '#eee',
+        opacity: 0.6,
+    },
+    slotTextDisabled: {
+        color: '#999',
     },
     footer: {
         position: 'absolute',
@@ -414,10 +608,14 @@ const styles = StyleSheet.create({
     priceLabel: {
         fontSize: 14,
         color: '#666',
+        flex: 1,
     },
     priceValue: {
-        fontSize: 14,
+        fontSize: 16,
         color: '#333',
+        fontWeight: 'bold',
+        textAlign: 'right',
+        minWidth: 100,
     },
     bookButton: {
         backgroundColor: Colors.light.brandBlue,

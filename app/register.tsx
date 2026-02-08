@@ -1,24 +1,80 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, ScrollView, Image } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, ScrollView, Image, Modal } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
+import * as ExpoLocation from 'expo-location';
 import axios from 'axios';
 import { Colors } from '@/constants/theme';
 import Animated, { FadeInUp, FadeInDown, BounceIn } from 'react-native-reanimated';
 import CONFIG from '@/constants/Config';
 
-const API_URL = CONFIG.API_URL;
+const API_URL = CONFIG.API_URL.endsWith('/') ? CONFIG.API_URL.slice(0, -1) : CONFIG.API_URL;
 
 export default function RegisterScreen() {
     const [name, setName] = useState('');
     const [phone, setPhone] = useState('');
     const [password, setPassword] = useState('');
+    const [showPassword, setShowPassword] = useState(false);
     const [role, setRole] = useState('customer');
     const [city, setCity] = useState('');
     const [serviceCategory, setServiceCategory] = useState('');
     const [aadharImage, setAadharImage] = useState<any>(null);
     const [loading, setLoading] = useState(false);
+    const [availableServices, setAvailableServices] = useState<any[]>([]);
+    const [showServiceModal, setShowServiceModal] = useState(false);
+    const [fetchingServices, setFetchingServices] = useState(false);
+    const [detectingCity, setDetectingCity] = useState(false);
     const router = useRouter();
+
+    React.useEffect(() => {
+        if (role === 'provider') {
+            fetchServices();
+        }
+    }, [role]);
+
+    React.useEffect(() => {
+        autoDetectCity();
+    }, []);
+
+    const autoDetectCity = async () => {
+        setDetectingCity(true);
+        try {
+            const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
+            if (status !== 'granted') return;
+
+            const loc = await ExpoLocation.getCurrentPositionAsync({});
+            const reverse = await ExpoLocation.reverseGeocodeAsync({
+                latitude: loc.coords.latitude,
+                longitude: loc.coords.longitude
+            });
+
+            if (reverse.length > 0) {
+                const detectedCity = reverse[0].city || reverse[0].region || '';
+                if (detectedCity) {
+                    // Normalize "Pimpri Chinchwad" to "Pune" for consistency
+                    const normalized = detectedCity.toLowerCase().includes('pimpri') ? 'Pune' : detectedCity;
+                    setCity(normalized);
+                }
+            }
+        } catch (err) {
+            console.warn('Auto-detect city failed:', err);
+        } finally {
+            setDetectingCity(false);
+        }
+    };
+
+    const fetchServices = async () => {
+        setFetchingServices(true);
+        try {
+            const res = await axios.get(`${API_URL}/services?all=true`);
+            setAvailableServices(res.data);
+        } catch (err) {
+            console.error('Fetch Services Error:', err);
+        } finally {
+            setFetchingServices(false);
+        }
+    };
 
     const pickImage = async () => {
         const result = await ImagePicker.launchImageLibraryAsync({
@@ -34,6 +90,7 @@ export default function RegisterScreen() {
     };
 
     const handleRegister = async () => {
+        console.log('DEBUG: handleRegister called');
         if (!name || !phone || !password || !city) {
             Alert.alert('Error', 'Please fill all required fields');
             return;
@@ -46,12 +103,26 @@ export default function RegisterScreen() {
 
         setLoading(true);
 
+        let lat, lng;
+        try {
+            const { status } = await ExpoLocation.requestForegroundPermissionsAsync();
+            if (status === 'granted') {
+                const loc = await ExpoLocation.getCurrentPositionAsync({});
+                lat = loc.coords.latitude;
+                lng = loc.coords.longitude;
+            }
+        } catch (e) {
+            console.warn('Could not get location during registration:', e);
+        }
+
         const formData = new FormData();
         formData.append('name', name);
         formData.append('phone', phone);
         formData.append('password', password);
         formData.append('role', role);
         formData.append('city', city);
+        if (lat) formData.append('lat', lat.toString());
+        if (lng) formData.append('lng', lng.toString());
 
         if (role === 'provider') {
             formData.append('serviceCategory', serviceCategory);
@@ -63,14 +134,25 @@ export default function RegisterScreen() {
         }
 
         try {
-            await axios.post(`${API_URL}/auth/register`, formData, {
+            console.log(`[Registration] Sending request to: ${API_URL}/auth/register`);
+            console.log(`[Registration] Form Data:`, JSON.stringify(Object.fromEntries((formData as any).getParts().map((p: any) => [p.fieldName, p.string || 'FILE'])), null, 2));
+            
+            const response = await axios.post(`${API_URL}/auth/register`, formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
             });
+            
+            console.log('[Registration] Success:', response.data);
             Alert.alert('Success', role === 'provider'
                 ? 'Account created! Please wait for admin approval before logging in.'
                 : 'Account created! Please login.');
             router.replace('/');
         } catch (err: any) {
+            console.error('[Registration] Error Details:', {
+                message: err.message,
+                status: err.response?.status,
+                data: err.response?.data,
+                url: `${API_URL}/auth/register`
+            });
             Alert.alert('Error', err.response?.data?.message || 'Registration failed');
         } finally {
             setLoading(false);
@@ -105,22 +187,44 @@ export default function RegisterScreen() {
                     placeholderTextColor="#888"
                 />
 
-                <TextInput
-                    style={styles.input}
-                    placeholder="Password *"
-                    value={password}
-                    onChangeText={setPassword}
-                    secureTextEntry
-                    placeholderTextColor="#888"
-                />
+                <View style={styles.passwordContainer}>
+                    <TextInput
+                        style={styles.passwordInput}
+                        placeholder="Password *"
+                        value={password}
+                        onChangeText={setPassword}
+                        secureTextEntry={!showPassword}
+                        placeholderTextColor="#888"
+                    />
+                    <TouchableOpacity 
+                        style={styles.eyeIcon} 
+                        onPress={() => setShowPassword(!showPassword)}
+                    >
+                        <Ionicons 
+                            name={showPassword ? "eye-off" : "eye"} 
+                            size={24} 
+                            color="#888" 
+                        />
+                    </TouchableOpacity>
+                </View>
 
-                <TextInput
-                    style={styles.input}
-                    placeholder="City (e.g. Mumbai, Delhi) *"
-                    value={city}
-                    onChangeText={setCity}
-                    placeholderTextColor="#888"
-                />
+                <View style={{ width: '100%', flexDirection: 'row', alignItems: 'center' }}>
+                    <TextInput
+                        style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                        placeholder="City (Detecting...) *"
+                        value={city}
+                        onChangeText={setCity}
+                        placeholderTextColor="#888"
+                    />
+                    {detectingCity && (
+                        <ActivityIndicator 
+                            size="small" 
+                            color={Colors.light.brandBlue} 
+                            style={{ position: 'absolute', right: 15 }} 
+                        />
+                    )}
+                </View>
+                <Text style={styles.hintText}>Dynamic detection based on your current location</Text>
 
                 <Text style={styles.label}>Select Role:</Text>
                 <View style={styles.roleContainer}>
@@ -140,13 +244,57 @@ export default function RegisterScreen() {
 
                 {role === 'provider' && (
                     <View style={{ width: '100%' }}>
-                        <TextInput
-                            style={styles.input}
-                            placeholder="Service Category (e.g. Cleaning) *"
-                            value={serviceCategory}
-                            onChangeText={setServiceCategory}
-                            placeholderTextColor="#888"
-                        />
+                        <TouchableOpacity 
+                            style={[styles.input, { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }]} 
+                            onPress={() => setShowServiceModal(true)}
+                        >
+                            <Text style={{ color: serviceCategory ? '#000' : '#888', fontSize: 16 }}>
+                                {serviceCategory || "Select Service Category *"}
+                            </Text>
+                            <Ionicons name="chevron-down" size={20} color="#888" />
+                        </TouchableOpacity>
+
+                        {/* Service Selection Modal */}
+                        <Modal 
+                            visible={showServiceModal} 
+                            transparent 
+                            animationType="fade"
+                            onRequestClose={() => setShowServiceModal(false)}
+                        >
+                            <View style={styles.modalOverlay}>
+                                <View style={styles.modalContent}>
+                                    <Text style={styles.modalTitle}>Choose Your Service</Text>
+                                    {fetchingServices ? (
+                                        <ActivityIndicator color={Colors.light.brandBlue} size="large" />
+                                    ) : (
+                                        <ScrollView style={{ maxHeight: 300 }}>
+                                            {availableServices.map((s) => (
+                                                <TouchableOpacity
+                                                    key={s._id}
+                                                    style={styles.serviceOption}
+                                                    onPress={() => {
+                                                        setServiceCategory(s.name);
+                                                        setShowServiceModal(false);
+                                                    }}
+                                                >
+                                                    <Text style={styles.serviceOptionText}>{s.name}</Text>
+                                                </TouchableOpacity>
+                                            ))}
+                                            {availableServices.length === 0 && (
+                                                <Text style={styles.emptyText}>No services available</Text>
+                                            )}
+                                        </ScrollView>
+                                    )}
+                                    <TouchableOpacity 
+                                        style={styles.closeButton} 
+                                        onPress={() => setShowServiceModal(false)}
+                                    >
+                                        <Text style={styles.closeButtonText}>Cancel</Text>
+                                    </TouchableOpacity>
+                                </View>
+                            </View>
+                        </Modal>
+
                         <TouchableOpacity style={styles.imagePicker} onPress={pickImage}>
                             <Text style={styles.imagePickerText}>
                                 {aadharImage ? 'Aadhar Uploaded ✓' : 'Upload Aadhar Card Image *'}
@@ -170,7 +318,7 @@ export default function RegisterScreen() {
                     )}
                 </TouchableOpacity>
 
-                <TouchableOpacity onPress={() => router.back()}>
+                <TouchableOpacity onPress={() => router.back()} style={{ marginTop: 20 }}>
                     <Text style={styles.linkText}>Already have an account? Login</Text>
                 </TouchableOpacity>
             </Animated.View>
@@ -208,12 +356,6 @@ const styles = StyleSheet.create({
         textAlign: 'center',
         marginBottom: 5,
     },
-    subtitle: {
-        fontSize: 18,
-        color: '#666',
-        textAlign: 'center',
-        marginBottom: 20,
-    },
     input: {
         width: '100%',
         backgroundColor: '#f9f9f9',
@@ -223,6 +365,26 @@ const styles = StyleSheet.create({
         borderRadius: 10,
         marginBottom: 15,
         fontSize: 16,
+        color: '#000',
+    },
+    passwordContainer: {
+        width: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#f9f9f9',
+        borderWidth: 1,
+        borderColor: '#eee',
+        borderRadius: 10,
+        marginBottom: 15,
+    },
+    passwordInput: {
+        flex: 1,
+        padding: 15,
+        fontSize: 16,
+        color: '#000',
+    },
+    eyeIcon: {
+        padding: 10,
     },
     label: {
         width: '100%',
@@ -292,10 +454,58 @@ const styles = StyleSheet.create({
         fontSize: 18,
         fontWeight: 'bold',
     },
+    hintText: {
+        fontSize: 12,
+        color: '#888',
+        marginTop: 4,
+        marginLeft: 4,
+    },
     linkText: {
         color: Colors.light.brandBlue,
         textAlign: 'center',
-        marginTop: 20,
         fontSize: 16,
     },
+    modalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0,0,0,0.5)',
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    modalContent: {
+        width: '90%',
+        backgroundColor: '#fff',
+        borderRadius: 15,
+        padding: 20,
+        elevation: 10,
+    },
+    modalTitle: {
+        fontSize: 20,
+        fontWeight: 'bold',
+        color: Colors.light.brandBlue,
+        marginBottom: 15,
+        textAlign: 'center',
+    },
+    serviceOption: {
+        padding: 15,
+        borderBottomWidth: 1,
+        borderBottomColor: '#eee',
+    },
+    serviceOptionText: {
+        fontSize: 16,
+        color: '#333',
+    },
+    closeButton: {
+        marginTop: 15,
+        padding: 10,
+        alignItems: 'center',
+    },
+    closeButtonText: {
+        color: 'red',
+        fontWeight: 'bold',
+    },
+    emptyText: {
+        textAlign: 'center',
+        color: '#888',
+        padding: 20,
+    }
 });
